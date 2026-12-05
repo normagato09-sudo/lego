@@ -309,3 +309,86 @@ export async function cambiarCantidad(id: number, cambio: number): Promise<numbe
     return null;
   }
 }
+
+export type ResultadoRapido =
+  | { error: string }
+  | {
+      /** Fila donde se ha guardado. */
+      id: number;
+      /** true si la fila es nueva (para poder deshacer borrándola). */
+      creada: boolean;
+      /** Unidades que se han sumado ahora. */
+      sumadas: number;
+      /** Unidades que hay ahora en esa fila. */
+      total: number;
+    };
+
+/**
+ * Modo rápido: añade una pieza SIN salir de la pantalla.
+ * Igual que guardarPieza (si ya existe la misma pieza + color + caja, suma),
+ * pero devuelve el resultado en vez de volver a la lista.
+ */
+export async function anadirRapido(formulario: FormData): Promise<ResultadoRapido> {
+  await exigirSesion();
+  try {
+    const d = await leerFormulario(formulario, 1);
+    if (typeof d === "string") return { error: d };
+
+    const sql = getSql();
+    const igual = await buscarIgual(d);
+    let fila: { id: number; total: number; creada: boolean } | undefined;
+    if (igual !== undefined) {
+      const r = (await sql`
+        update piezas set cantidad = least(9999, cantidad + ${d.cantidad}), actualizada = now()
+        where id = ${igual}
+        returning id::integer as id, cantidad as total, false as creada
+      `) as { id: number; total: number; creada: boolean }[];
+      fila = r[0];
+    } else {
+      const r = (await sql`
+        insert into piezas (forma, subtipo, pieza, color, cantidad, ubicacion, part_num, color_rb)
+        values (${d.pieza.forma}, ${d.pieza.subtipo}, ${d.pieza.clave}, ${d.color}, ${d.cantidad},
+                ${d.ubicacion}, ${d.pieza.partNum}, ${d.colorRb})
+        on conflict on constraint piezas_sin_repetir
+        do update set cantidad = least(9999, piezas.cantidad + excluded.cantidad), actualizada = now()
+        returning id::integer as id, cantidad as total, (xmax = 0) as creada
+      `) as { id: number; total: number; creada: boolean }[];
+      fila = r[0];
+    }
+    if (!fila) return { error: ERROR_CONEXION };
+    revalidatePath("/");
+    revalidatePath("/cajas");
+    return { id: fila.id, creada: fila.creada, sumadas: d.cantidad, total: fila.total };
+  } catch (e) {
+    console.error("No se pudo guardar la pieza (modo rápido)", e);
+    return { error: ERROR_CONEXION };
+  }
+}
+
+/**
+ * Deshace lo último del modo rápido: si la fila era nueva la borra;
+ * si no, resta las unidades que se sumaron.
+ */
+export async function deshacerRapido(id: number, creada: boolean, sumadas: number): Promise<{ error?: string }> {
+  await exigirSesion();
+  if (!Number.isInteger(id) || !Number.isInteger(sumadas) || sumadas < 1 || sumadas > 9999) {
+    return { error: "No se puede deshacer." };
+  }
+  try {
+    const sql = getSql();
+    if (creada) {
+      await sql`delete from piezas where id = ${id}`;
+    } else {
+      await sql`
+        update piezas set cantidad = greatest(0, cantidad - ${sumadas}), actualizada = now()
+        where id = ${id}
+      `;
+    }
+    revalidatePath("/");
+    revalidatePath("/cajas");
+    return {};
+  } catch (e) {
+    console.error("No se pudo deshacer", e);
+    return { error: "No se pudo deshacer. Revisa la conexión." };
+  }
+}
